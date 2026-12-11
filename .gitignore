@@ -14,7 +14,11 @@ backend/.env
 frontend/.env
 frontend/.env.local
 
+# Conversation voice clips stored by the backend in local dev (MEDIA_DIR default ./data/audio)
+backend/data/
+
 # Node / Frontend
+*.tsbuildinfo
 frontend/node_modules/
 frontend/dist/
 admin-web/node_modules/

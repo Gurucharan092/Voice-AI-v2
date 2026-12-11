@@ -89,3 +89,31 @@ spoken lines. Keep it under 90 seconds.
 | SMS does not arrive | Check the gateway app's log; otherwise copy the packet and use **Paste SMS** on the board |
 | Tunnel dies | Restart `cloudflared`, open the new URL on the phone |
 | Nothing works | Play the backup video and walk through the rule trace on a screenshot |
+
+## 7. Two-way voice conversation + AI copilot (zero-key)
+
+Works with plain `docker compose up --build` and no API keys (Chrome / Edge for browser speech recognition).
+
+1. Tab A: <http://localhost:3000> → **Continue as EMT**. Type or speak a handover so a case exists.
+2. Tab B (separate window, so it keeps its own demo sign-in): **Continue as ER** and select the case.
+   Both tabs show a **Talk to ER doctor / Talk to ambulance** thread marked `LIVE`.
+3. Tab A: switch **Auto-Play ER Voice** on, pick **தமிழ் Tamil** in the thread, then hold (or tap) the
+   mic and say: "nenju vali romba irukku, BP 85 by 50, pulse 135, SpO2 89". Tab B shows
+   *Attender is recording…* while you speak.
+4. Tab B receives the voice bubble (playable clip + transcript + English clinical normalisation), a red
+   **Acuity escalated** system message and banner (NEWS2 / ESI recomputed by the deterministic scorers),
+   and new red-flag copilot questions.
+5. Tab B taps **Send** on a copilot question: Tab A shows it with the Tamil translation and reads it
+   aloud (hands-free). Tab A's copilot chips tell the attender, in Tamil, what to share next.
+
+Copilot output is always labelled **AI Support Suggestion — Clinician Verified Only**. It never gives a
+diagnosis, a medication dose, or an acuity score: suggestions that look like one are dropped in code.
+Admins can review transcripts, acuity changes and suggestion adoption in the admin portal's
+**Conversation audit** tab.
+
+API: `GET /api/cases/{id}/messages`, `POST /api/cases/{id}/messages/voice` (multipart audio and/or
+`transcript`), `POST /api/cases/{id}/messages/text` (text or `suggestion_id`),
+`POST /api/cases/{id}/suggestions/{sid}/dismiss`, `GET /api/cases/{id}/messages/{mid}/audio`,
+WebSocket `/ws/cases/{id}` (`message.created`, `message.updated`, `suggestions.updated`,
+`case.acuity_updated`, `presence.recording`). Voice clips are stored under `MEDIA_DIR`
+(`/data/audio` in Docker), max `MAX_AUDIO_MB` (10 MB).

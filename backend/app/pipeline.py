@@ -546,3 +546,125 @@ def confirm_vitals_tap(case_id: str) -> CasePayload:
     save_case(existing)
     log_audit(case_id=existing.id, event_type="readback.tap", created_at=now, provider="tap")
     return existing
+
+
+# ---------------------------------------------------------------------------------------------
+# Two-way conversation: incremental ATMIST merge + deterministic re-scoring per voice / text turn
+# ---------------------------------------------------------------------------------------------
+
+class MergeResult:
+    """Outcome of merging one conversation turn into the case's ATMIST record."""
+
+    def __init__(self, atmist: ATMIST, changed: dict[str, Any], treatments_added: list[str],
+                 provider: Optional[str], raw_llm_output: Optional[str], extracted: Optional[ATMIST]) -> None:
+        self.atmist = atmist
+        self.changed = changed
+        self.treatments_added = treatments_added
+        self.provider = provider
+        self.raw_llm_output = raw_llm_output
+        self.extracted = extracted
+
+
+async def merge_atmist_update(existing_atmist: ATMIST, new_turn_text: str) -> MergeResult:
+    """Merge only what a new attender / EMT turn states into the case's ATMIST.
+
+    Extraction runs in update mode (unmentioned fields come back null) and _merge_atmist copies only
+    non-null values, so earlier confirmed fields are never wiped. Identity and complaint are filled
+    only when still empty. If no extractor answers (no keys and MOCK_AI_FALLBACK off), the record is
+    returned unchanged: a conversation message must never fail because extraction did.
+    """
+    text = (new_turn_text or "").strip()
+    if not text:
+        return MergeResult(existing_atmist.model_copy(deep=True), {}, [], None, None, None)
+    try:
+        ext = await extract_atmist(text, is_update=True)
+    except Exception:
+        return MergeResult(existing_atmist.model_copy(deep=True), {}, [], "unavailable", None, None)
+    merged, changed, treatments_added = _merge_atmist(
+        existing_atmist, ext.atmist, preserve_identity_and_complaint=True
+    )
+    return MergeResult(merged, changed, treatments_added, ext.provider, ext.raw_llm_output, ext.atmist)
+
+
+def acuity_worsened(prev_news2: int, prev_esi: int, new_news2: int, new_esi: int) -> bool:
+    """Escalation rule for conversation turns: NEWS2 up by >= 2, or ESI moves to a more urgent
+    level (lower number)."""
+    return (new_news2 - prev_news2) >= 2 or new_esi < prev_esi
+
+
+class ConversationTurnResult:
+    def __init__(self, case: CasePayload, changed: dict[str, Any], prev_news2: int, prev_esi: int) -> None:
+        self.case = case
+        self.changed = changed
+        self.prev_news2 = prev_news2
+        self.prev_esi = prev_esi
+
+    @property
+    def new_news2(self) -> int:
+        return self.case.scoring.news2.total_score
+
+    @property
+    def new_esi(self) -> int:
+        return self.case.scoring.esi.level
+
+    @property
+    def acuity_changed(self) -> bool:
+        return self.new_news2 != self.prev_news2 or self.new_esi != self.prev_esi
+
+    @property
+    def worsened(self) -> bool:
+        return acuity_worsened(self.prev_news2, self.prev_esi, self.new_news2, self.new_esi)
+
+
+async def process_conversation_turn(case_id: str, transcript: str) -> ConversationTurnResult:
+    """Apply one attender / EMT conversation turn: merge new facts, re-run compute_news2 and
+    compute_esi (deterministic, the only acuity authority) and record a timeline entry if anything
+    changed. Raises KeyError for an unknown case."""
+    existing = get_case(case_id)
+    if not existing:
+        raise KeyError(case_id)
+    prev_news2 = existing.scoring.news2.total_score
+    prev_esi = existing.scoring.esi.level
+
+    result = await merge_atmist_update(existing.atmist, transcript)
+    if not result.changed:
+        return ConversationTurnResult(existing, {}, prev_news2, prev_esi)
+
+    checked_map = {item.id: item.checked for item in existing.scoring.esi.bay_prep}
+    scoring = _score_case(result.atmist, existing_checked=checked_map)
+    now = utc_now_iso()
+    existing.atmist = result.atmist
+    existing.scoring = scoring
+    existing.followup = pick_followup(result.atmist)
+    existing.updated_at = now
+    # New numbers heard in conversation are read back to the ambulance like any en-route update
+    update_fields = changed_readback_fields(result.changed)
+    if update_fields:
+        readback = build_readback(result.atmist, only=update_fields, prefix="Heard update")
+        if readback:
+            existing.readback = readback
+            existing.vitals_confirmed = False
+            existing.vitals_confirmed_by = None
+    existing.timeline.append(
+        TimelineEntry(
+            timestamp=now,
+            source="conversation",
+            transcript=transcript,
+            changed_fields=result.changed,
+            vitals_snapshot=result.atmist.vitals.model_copy(deep=True),
+            treatments_added=result.treatments_added,
+            news2_total=scoring.news2.total_score,
+            esi_level=scoring.esi.level,
+        )
+    )
+    save_case(existing)
+    log_audit(
+        case_id=existing.id,
+        event_type="conversation.merge",
+        created_at=now,
+        transcript=transcript,
+        raw_llm_output=result.raw_llm_output,
+        validated_obj=result.extracted.model_dump() if result.extracted else None,
+        provider=result.provider,
+    )
+    return ConversationTurnResult(existing, result.changed, prev_news2, prev_esi)

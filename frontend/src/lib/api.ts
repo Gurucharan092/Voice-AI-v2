@@ -1,4 +1,5 @@
 import type { CasePayload, HandoverResponse } from '../types/handover';
+import type { AttenderLanguage, CaseMessage, ConversationResponse, SenderRole } from '../types/conversation';
 import { getAccessToken } from './supabase';
 
 const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') || '';
@@ -290,4 +291,93 @@ export async function ingestSmsPacket(packet: string): Promise<HandoverResponse>
     5000,
   );
   return parseJsonOrThrow<HandoverResponse>(resp);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Two-way conversation + AI copilot
+// ---------------------------------------------------------------------------------------------
+
+export async function fetchConversation(caseId: string): Promise<ConversationResponse> {
+  const resp = await fetchWithTimeout(apiUrl(`/api/cases/${encodeURIComponent(caseId)}/messages`), { method: 'GET' }, 8000);
+  return parseJsonOrThrow<ConversationResponse>(resp);
+}
+
+export async function sendVoiceMessage(
+  caseId: string,
+  payload: {
+    audio?: Blob | null;
+    extension?: string;
+    transcript?: string;
+    senderRole: SenderRole;
+    targetLanguage?: AttenderLanguage | null;
+    durationSec?: number;
+    speechLang?: string;
+    /** Suggestion used as the prompt for this reply (counted as adopted) */
+    suggestionId?: string;
+  },
+): Promise<CaseMessage> {
+  const form = new FormData();
+  if (payload.audio && payload.audio.size > 0) {
+    form.append('audio', payload.audio, `clip.${payload.extension || 'webm'}`);
+  }
+  if (payload.transcript?.trim()) form.append('transcript', payload.transcript.trim());
+  form.append('sender_role', payload.senderRole);
+  if (payload.targetLanguage) form.append('target_language', payload.targetLanguage);
+  if (payload.durationSec !== undefined) form.append('duration_sec', String(Math.round(payload.durationSec * 10) / 10));
+  if (payload.speechLang) form.append('speech_lang', payload.speechLang);
+  if (payload.suggestionId) form.append('suggestion_id', payload.suggestionId);
+  const resp = await fetchWithTimeout(
+    apiUrl(`/api/cases/${encodeURIComponent(caseId)}/messages/voice`),
+    { method: 'POST', body: form },
+    PIPELINE_TIMEOUT_MS,
+  );
+  return parseJsonOrThrow<CaseMessage>(resp);
+}
+
+export async function sendTextMessage(
+  caseId: string,
+  payload: { text?: string; senderRole: SenderRole; suggestionId?: string; targetLanguage?: AttenderLanguage | null },
+): Promise<CaseMessage> {
+  const resp = await fetchWithTimeout(
+    apiUrl(`/api/cases/${encodeURIComponent(caseId)}/messages/text`),
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: payload.text?.trim() || null,
+        sender_role: payload.senderRole,
+        suggestion_id: payload.suggestionId ?? null,
+        target_language: payload.targetLanguage ?? null,
+      }),
+    },
+    10000,
+  );
+  return parseJsonOrThrow<CaseMessage>(resp);
+}
+
+export async function dismissSuggestion(caseId: string, suggestionId: string): Promise<void> {
+  const resp = await fetchWithTimeout(
+    apiUrl(`/api/cases/${encodeURIComponent(caseId)}/suggestions/${encodeURIComponent(suggestionId)}/dismiss`),
+    { method: 'POST' },
+    6000,
+  );
+  await parseJsonOrThrow<unknown>(resp);
+}
+
+// Voice clips need the Authorization header, so they are fetched as blobs (an <audio src> cannot
+// send it) and kept as object URLs for the life of the page.
+const audioUrlCache = new Map<string, Promise<string>>();
+
+export function fetchMessageAudioUrl(audioPath: string): Promise<string> {
+  let pending = audioUrlCache.get(audioPath);
+  if (!pending) {
+    pending = (async () => {
+      const resp = await fetchWithTimeout(apiUrl(audioPath), { method: 'GET' }, 15000);
+      if (!resp.ok) throw new Error(`Audio HTTP ${resp.status}`);
+      return URL.createObjectURL(await resp.blob());
+    })();
+    pending.catch(() => audioUrlCache.delete(audioPath));
+    audioUrlCache.set(audioPath, pending);
+  }
+  return pending;
 }

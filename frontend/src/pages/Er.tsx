@@ -20,6 +20,7 @@ import { closeCases, fetchCases, fetchHealth, ingestSmsPacket, markBayReady, tog
 import type { HealthStatus } from '../lib/api';
 import { playErChime, unlockAudio } from '../lib/audio';
 import { useCaseSocket } from '../hooks/useCaseSocket';
+import VoiceThread from '../components/VoiceThread';
 import type { CasePayload } from '../types/handover';
 import SignOutButton from '../auth/SignOutButton';
 
@@ -694,6 +695,17 @@ export default function ErPage() {
                   </div>
                 </div>
               </div>
+
+              {/* Two-way voice conversation with the ambulance + AI copilot questions */}
+              <VoiceThread
+                key={activeCase.id}
+                caseId={activeCase.id}
+                portal="er"
+                browserSpeech={!(health?.groq_configured || health?.gemini_configured || health?.local_asr)}
+                onCaseUpdated={(updated) =>
+                  setCases((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
+                }
+              />
 
               {/* Vitals Timeline */}
               <div className="rounded-3xl bg-slate-900 border border-slate-800 p-5">

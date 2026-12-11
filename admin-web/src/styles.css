@@ -89,6 +89,46 @@ input:focus { border-color: #fbbf24; box-shadow: 0 0 0 3px rgba(251, 191, 36, .1
 .approve { flex: 0 0 auto; color: #06120d; background: #4ade80; }
 .approve:hover { background: #86efac; }
 
+/* Admin tabs + conversation audit */
+.content.wide, .content:has(.audit) { width: min(1200px, 100%); }
+.tabs { display: flex; gap: 8px; margin-bottom: 18px; }
+.tabs button { min-height: 38px; padding: 0 14px; border: 1px solid #35425a; border-radius: 10px; color: #cbd5e1; background: #0d1626; font-weight: 800; }
+.tabs button.active { color: #111827; background: #fbbf24; border-color: #fbbf24; }
+.audit { width: 100%; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 18px 0; }
+.stats div { display: grid; gap: 2px; padding: 12px 14px; border: 1px solid #253149; border-radius: 12px; background: #0b1322; }
+.stats strong { font-size: 22px; }
+.stats span { color: #9aa8bc; font-size: 12px; }
+.table-wrap { overflow-x: auto; }
+.audit-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.audit-table th { text-align: left; color: #9aa8bc; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; padding: 8px 10px; border-bottom: 1px solid #253149; }
+.audit-table td { padding: 9px 10px; border-bottom: 1px solid #1b2538; vertical-align: top; }
+.audit-table tbody tr { cursor: pointer; }
+.audit-table tbody tr:hover, .audit-table tbody tr.selected { background: #121d31; }
+.tag { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 6px; background: #1e293b; color: #cbd5e1; font-size: 10px; font-weight: 800; text-transform: uppercase; }
+.audit-detail { margin-top: 22px; padding-top: 18px; border-top: 1px solid #253149; }
+.audit-detail h3 { margin: 0 0 6px; font-size: 18px; }
+.audit-detail h4 { margin: 20px 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: #fbbf24; }
+.timeline { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 13px; }
+.timeline li { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; color: #cbd5e1; }
+.timeline li.changed { color: #fecaca; font-weight: 700; }
+.delta { color: #f87171; font-size: 11px; text-transform: uppercase; }
+.transcript { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.transcript li { padding: 10px 12px; border-radius: 12px; border: 1px solid #253149; background: #0b1322; }
+.transcript li.role-er_clinician { border-color: rgba(56, 189, 248, .4); }
+.transcript li.role-attender, .transcript li.role-emt { border-color: rgba(251, 191, 36, .4); }
+.transcript li.role-system { border-color: rgba(248, 113, 113, .5); background: rgba(127, 29, 29, .18); }
+.transcript .meta { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: #9aa8bc; margin-bottom: 4px; }
+.transcript p { margin: 4px 0 0; font-size: 14px; }
+.translation { color: #a5b4fc; font-size: 12px; }
+.transcript audio { width: 100%; max-width: 360px; height: 34px; margin-top: 4px; }
+.secondary.small { min-height: 30px; padding: 0 10px; font-size: 12px; }
+.status { padding: 1px 7px; border-radius: 6px; font-size: 11px; font-weight: 800; }
+.status-used { color: #bbf7d0; background: rgba(20, 83, 45, .4); }
+.status-dismissed { color: #fecaca; background: rgba(127, 29, 29, .35); }
+.status-active { color: #fde68a; background: rgba(120, 53, 15, .35); }
+.status-superseded { color: #cbd5e1; background: #1e293b; }
+
 @media (max-width: 560px) {
   .panel { padding: 24px 20px; }
   .topbar { align-items: flex-start; }

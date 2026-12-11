@@ -1,6 +1,7 @@
 import { FormEvent, useCallback, useEffect, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import { adminEmail, apiBase, supabase } from './supabase';
+import ConversationAudit from './ConversationAudit';
 
 interface PendingErUser {
   user_id: string;
@@ -36,6 +37,7 @@ export default function AdminApp() {
   const [notice, setNotice] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [busyUser, setBusyUser] = useState<string | null>(null);
+  const [tab, setTab] = useState<'approvals' | 'audit'>('approvals');
 
   const loadUsers = useCallback(async (activeSession: Session) => {
     const response = await authenticatedFetch('/api/admin/pending-er-users', activeSession);
@@ -198,11 +200,21 @@ export default function AdminApp() {
         <header className="topbar">
           <div>
             <p className="eyebrow">GoldenHour Voice</p>
-            <h1>ER access approvals</h1>
+            <h1>{tab === 'approvals' ? 'ER access approvals' : 'Conversation audit'}</h1>
             <p className="muted">Signed in as {adminEmail}</p>
           </div>
           <button className="secondary" type="button" onClick={() => void signOut()}>Sign out</button>
         </header>
+        <nav className="tabs" aria-label="Admin sections">
+          <button type="button" className={tab === 'approvals' ? 'active' : ''} aria-pressed={tab === 'approvals'} onClick={() => setTab('approvals')}>
+            ER approvals
+          </button>
+          <button type="button" className={tab === 'audit' ? 'active' : ''} aria-pressed={tab === 'audit'} onClick={() => setTab('audit')}>
+            Conversation audit
+          </button>
+        </nav>
+        {tab === 'audit' && <ConversationAudit session={session} />}
+        {tab === 'approvals' && (
         <section className="panel request-panel">
           <div className="section-title">
             <div>
@@ -242,6 +254,7 @@ export default function AdminApp() {
             </ul>
           )}
         </section>
+        )}
       </div>
     </main>
   );

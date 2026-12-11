@@ -1,19 +1,49 @@
 """FastAPI application entry point, REST routes, and WebSocket hub."""
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 from uuid import UUID
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+import re
+
+from fastapi import (
+    BackgroundTasks,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 import httpx
 from pydantic import BaseModel, Field
 
 from app import sms_gateway
-from app.asr import ASRError, local_asr_available
+from app.asr import ASRError, local_asr_available, transcribe_audio
 from app.config import get_settings
-from app.db import UserProfile, get_case, get_engine, init_db, list_cases, log_audit, save_case
+from app import conversation as convo
+from app.copilot import attender_language, llm_available
+from app.db import (
+    UserProfile,
+    conversation_stats,
+    get_case,
+    get_engine,
+    get_message_row,
+    get_suggestion,
+    init_db,
+    list_cases,
+    list_messages,
+    list_suggestions,
+    log_audit,
+    mark_messages_read,
+    save_case,
+    set_suggestion_status,
+)
 from app.extract import ExtractionError, warm_up_local_llm
 from app.pipeline import (
     EmptyHandoverError,
@@ -27,8 +57,12 @@ from app.pipeline import (
     process_text_handover,
 )
 from app.schema import (
+    AI_SUGGESTION_LABEL,
     BayReadyRequest,
+    CaseMessage,
     CasePayload,
+    ConversationResponse,
+    TextMessageRequest,
     ChecklistToggleRequest,
     HandoverResponse,
     SMSIngestRequest,
@@ -113,13 +147,19 @@ async def lifespan(_app: FastAPI):
 settings = get_settings()
 app = FastAPI(title="GoldenHour Voice API", version="0.1.0", lifespan=lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origin_list or ["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+def cors_options(s: Any = None) -> dict[str, Any]:
+    """CORS settings. Never pairs allow_origins=["*"] with allow_credentials=True."""
+    s = s or get_settings()
+    origins = s.cors_origin_list
+    return {
+        "allow_origins": origins,
+        "allow_credentials": s.cors_allow_credentials,
+        "allow_methods": ["*"],
+        "allow_headers": ["*"],
+    }
+
+
+app.add_middleware(CORSMiddleware, **cors_options(settings))
 
 
 # Fixed tokens the frontend sends in demo mode. Accepted only while demo_auth_enabled is true
@@ -180,9 +220,15 @@ async def _authenticate_token(token: str) -> str:
     return profile.portal_role
 
 
+# Conversation routes are open to both portals; each endpoint checks the caller's role itself.
+_CONVERSATION_PATH = re.compile(r"^/api/cases/[^/]+/(?:messages|suggestions)(?:/|$)")
+
+
 def _required_portal(path: str, method: str) -> Optional[str]:
     if path.startswith("/api/admin/"):
         return "admin"
+    if _CONVERSATION_PATH.match(path):
+        return None
     if path == "/api/me" or (method == "GET" and path.startswith("/api/cases/")):
         return None
     if method == "GET" and path == "/api/cases":
@@ -545,6 +591,266 @@ async def sms_webhook(request: Request) -> dict[str, Any]:
 
     await hub.broadcast_er("case.created" if created else "case.updated", case.model_dump())
     return {"ok": True, "case_id": case.id, "created": created, "from": sms_gateway.mask_sender(sender)}
+
+
+# ---------------------------------------------------------------------------------------------
+# Two-way conversation + AI copilot
+# ---------------------------------------------------------------------------------------------
+
+async def _notify_er_board(case: CasePayload) -> None:
+    await hub.broadcast_er("case.updated", case.model_dump())
+
+
+def _portal_role(request: Request) -> str:
+    return getattr(request.state, "portal_role", "")
+
+
+def _viewer_suggestions(case_id: str, portal_role: str):
+    if portal_role == "admin":
+        return list_suggestions(case_id, status="active")
+    target = convo.PORTAL_SUGGESTION_TARGET.get(portal_role)
+    return list_suggestions(case_id, target_role=target, status="active") if target else []
+
+
+def _use_suggestion(case_id: str, suggestion_id: str, portal: str):
+    """Validate that the caller's side owns the suggestion and mark it used (adopted)."""
+    suggestion = get_suggestion(case_id, suggestion_id)
+    if not suggestion:
+        raise HTTPException(status_code=404, detail="Suggestion not found")
+    if suggestion.target_role != convo.PORTAL_SUGGESTION_TARGET.get(portal):
+        raise HTTPException(status_code=403, detail="This suggestion belongs to the other side")
+    if suggestion.status == "dismissed":
+        raise HTTPException(status_code=409, detail="Suggestion was dismissed")
+    set_suggestion_status(case_id, suggestion.id, "used")
+    return suggestion
+
+
+@app.get("/api/cases/{case_id}/messages", response_model=ConversationResponse)
+async def get_conversation(case_id: str, request: Request, background: BackgroundTasks) -> ConversationResponse:
+    """Ordered conversation history plus the caller's active AI suggestions."""
+    case = convo.require_case(case_id)
+    role = _portal_role(request)
+    if role in convo.PORTAL_SENDER_ROLES:
+        mark_messages_read(case_id, set(convo.PORTAL_SENDER_ROLES[role]), utc_now_iso())
+    messages = list_messages(case_id)
+    if not list_suggestions(case_id):
+        # First look at this case: seed the copilot. Rule-based is instant; an LLM runs after the reply.
+        if llm_available():
+            background.add_task(convo.refresh_suggestions, case_id)
+        else:
+            await convo.refresh_suggestions(case_id)
+    return ConversationResponse(
+        case_id=case_id,
+        viewer_role=role,
+        attender_language=attender_language(case, messages),
+        acuity=convo.acuity_snapshot(case),
+        messages=messages,
+        suggestions=_viewer_suggestions(case_id, role),
+    )
+
+
+@app.post("/api/cases/{case_id}/messages/voice", response_model=CaseMessage)
+async def post_voice_message(
+    case_id: str,
+    request: Request,
+    background: BackgroundTasks,
+    audio: Optional[UploadFile] = File(default=None),
+    transcript: Optional[str] = Form(default=None),
+    sender_role: Optional[str] = Form(default=None),
+    target_language: Optional[str] = Form(default=None),
+    duration_sec: Optional[float] = Form(default=None),
+    speech_lang: Optional[str] = Form(default=None),
+    suggestion_id: Optional[str] = Form(default=None),
+) -> CaseMessage:
+    """Voice turn. Audio is stored and transcribed (Groq -> Gemini -> local Whisper -> the browser's
+    own transcript). With no audio, the browser SpeechRecognition transcript alone is accepted
+    (zero-key demo). If nothing can transcribe the clip it is still delivered as playable audio."""
+    case = convo.require_case(case_id)
+    role = convo.resolve_sender_role(_portal_role(request), sender_role)
+    if target_language not in (None, "", "en", "ta", "hi"):
+        raise HTTPException(status_code=422, detail="target_language must be en, ta or hi")
+    target_language = target_language or None
+    if duration_sec is not None and not (0 <= duration_sec <= 600):
+        raise HTTPException(status_code=422, detail="duration_sec must be between 0 and 600")
+    hint = (transcript or "").strip()[:2000] or None
+
+    message_id = convo.new_message_id()
+    audio_path: Optional[str] = None
+    mime: Optional[str] = None
+    text = hint
+    asr_provider = "browser-speech-recognition" if hint else None
+    if audio is not None:
+        mime, ext = convo.normalise_audio_type(audio.content_type, audio.filename)
+        limit = get_settings().max_audio_bytes
+        data = await audio.read(limit + 1)
+        if len(data) > limit:
+            raise HTTPException(status_code=413, detail=f"Voice clip is larger than {limit // (1024 * 1024)} MB")
+        if not data:
+            raise HTTPException(status_code=400, detail="Empty audio upload")
+        audio_path = convo.store_audio(case_id, message_id, data, ext)
+        try:
+            asr = await transcribe_audio(data, filename=f"clip{ext}", content_type=mime, transcript_hint=hint)
+            text, asr_provider = asr.transcript, asr.provider
+        except ASRError:
+            text, asr_provider = hint, None  # audio still plays on the other side
+    elif not hint:
+        raise HTTPException(status_code=422, detail="Send an audio clip or a transcript")
+    if suggestion_id:  # reply recorded with a suggestion as its prompt: counts as adopted
+        _use_suggestion(case_id, suggestion_id, _portal_role(request))
+
+    message = await convo.create_message(
+        case, role, "voice", text,
+        message_id=message_id, audio_path=audio_path, audio_mime_type=mime,
+        duration_sec=round(duration_sec, 1) if duration_sec is not None else None,
+        target_language=target_language, language_hint=speech_lang,
+    )
+    log_audit(case_id=case_id, event_type=f"conversation.voice.{role}", created_at=message.created_at,
+              transcript=text, provider=asr_provider)
+    background.add_task(convo.run_turn_pipeline, case_id, message, target_language, _notify_er_board)
+    return message
+
+
+@app.post("/api/cases/{case_id}/messages/text", response_model=CaseMessage)
+async def post_text_message(
+    case_id: str, body: TextMessageRequest, request: Request, background: BackgroundTasks
+) -> CaseMessage:
+    """Typed message, or a tapped AI suggestion (suggestion_id marks it "used")."""
+    case = convo.require_case(case_id)
+    portal = _portal_role(request)
+    role = convo.resolve_sender_role(portal, body.sender_role)
+    text = (body.text or "").strip()
+    translated: Optional[str] = None
+    if body.suggestion_id:
+        suggestion = _use_suggestion(case_id, body.suggestion_id, portal)
+        if not text:
+            if role == "er_clinician":
+                text, translated = suggestion.suggestion_text, suggestion.translated_suggestion
+            else:  # the attender says it in their own language; English kept as the translation
+                text = suggestion.translated_suggestion or suggestion.suggestion_text
+                translated = suggestion.suggestion_text if suggestion.translated_suggestion else None
+    if not text:
+        raise HTTPException(status_code=422, detail="Message text is empty")
+
+    message = await convo.create_message(
+        case, role, "text", text, target_language=body.target_language, translated_override=translated,
+    )
+    log_audit(case_id=case_id, event_type=f"conversation.text.{role}", created_at=message.created_at,
+              transcript=text, provider=f"suggestion:{body.suggestion_id}" if body.suggestion_id else "typed")
+    background.add_task(convo.run_turn_pipeline, case_id, message, body.target_language, _notify_er_board)
+    return message
+
+
+@app.post("/api/cases/{case_id}/suggestions/{suggestion_id}/dismiss")
+async def dismiss_suggestion(case_id: str, suggestion_id: str, request: Request,
+                             background: BackgroundTasks) -> dict[str, Any]:
+    convo.require_case(case_id)
+    portal = _portal_role(request)
+    target = convo.PORTAL_SUGGESTION_TARGET.get(portal)
+    if not target:
+        raise HTTPException(status_code=403, detail="Only the EMT / attender or ER portal can dismiss suggestions")
+    suggestion = get_suggestion(case_id, suggestion_id)
+    if not suggestion:
+        raise HTTPException(status_code=404, detail="Suggestion not found")
+    if suggestion.target_role != target:
+        raise HTTPException(status_code=403, detail="This suggestion belongs to the other side")
+    updated = set_suggestion_status(case_id, suggestion_id, "dismissed")
+    remaining = list_suggestions(case_id, target_role=target, status="active")
+    await convo.conversation_hub.broadcast_suggestions(case_id, target, remaining)
+    background.add_task(convo.refresh_suggestions, case_id)  # refill the dock without the dismissed one
+    return {"suggestion": updated.model_dump() if updated else None, "label": AI_SUGGESTION_LABEL}
+
+
+@app.get("/api/cases/{case_id}/messages/{message_id}/audio")
+def get_message_audio(case_id: str, message_id: str) -> FileResponse:
+    row = get_message_row(case_id, message_id)
+    if not row or not row.audio_path:
+        raise HTTPException(status_code=404, detail="Audio not found")
+    path = convo.resolve_audio_path(row.audio_path)
+    if not path:
+        raise HTTPException(status_code=404, detail="Audio file is missing")
+    return FileResponse(
+        path,
+        media_type=row.audio_mime_type or "audio/webm",
+        headers={"Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@app.get("/api/admin/conversations")
+def admin_conversations() -> list[dict[str, Any]]:
+    """Read-only audit list: every case with conversation activity and suggestion adoption."""
+    return conversation_stats()
+
+
+@app.get("/api/admin/cases/{case_id}/conversation")
+def admin_case_conversation(case_id: str) -> dict[str, Any]:
+    case = convo.require_case(case_id)
+    return {
+        "case": {
+            "id": case.id,
+            "status": case.status,
+            "created_at": case.created_at,
+            "complaint": case.atmist.mechanism_or_complaint,
+            "age": case.atmist.age,
+            "sex": case.atmist.sex,
+        },
+        "acuity": convo.acuity_snapshot(case).model_dump(),
+        "acuity_timeline": [
+            {"timestamp": t.timestamp, "source": t.source, "news2_total": t.news2_total,
+             "esi_level": t.esi_level, "changed_fields": t.changed_fields}
+            for t in case.timeline
+        ],
+        "messages": [m.model_dump() for m in list_messages(case_id)],
+        "suggestions": [s.model_dump() for s in list_suggestions(case_id)],
+        "ai_label": AI_SUGGESTION_LABEL,
+    }
+
+
+@app.websocket("/ws/cases/{case_id}")
+async def ws_case_conversation(websocket: WebSocket, case_id: str) -> None:
+    """Live conversation channel for one case (both portals; admin read-only).
+    Server events: message.created, message.updated, suggestions.updated, case.acuity_updated,
+    case.updated, presence.recording. Client event: {"event": "presence.recording",
+    "data": {"is_recording": bool, "role"?: "attender" | "emt"}}."""
+    token = next((p for p in websocket.scope.get("subprotocols", []) if p != "bearer"), "")
+    try:
+        role = await _authenticate_token(token)
+    except HTTPException as exc:
+        await websocket.close(code=4401 if exc.status_code == 401 else 4403)
+        return
+    if role not in ("emt", "er", "admin") or not get_case(case_id):
+        await websocket.close(code=4403 if role not in ("emt", "er", "admin") else 4404)
+        return
+    hub_ = convo.conversation_hub
+    await hub_.connect(case_id, websocket, role)
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(msg, dict) or msg.get("event") != "presence.recording" or role == "admin":
+                continue
+            data = msg.get("data") if isinstance(msg.get("data"), dict) else {}
+            requested = data.get("role")
+            speaker = requested if requested in convo.PORTAL_SENDER_ROLES[role] else convo.DEFAULT_SENDER_ROLE[role]
+            is_recording = bool(data.get("is_recording"))
+            if is_recording:
+                hub_.recording[websocket] = speaker
+            else:
+                hub_.recording.pop(websocket, None)
+            await hub_.broadcast(
+                case_id, "presence.recording",
+                {"case_id": case_id, "role": speaker, "is_recording": is_recording},
+                exclude=websocket,
+            )
+    except WebSocketDisconnect:
+        pass
+    finally:
+        was_recording = hub_.disconnect(case_id, websocket)
+        if was_recording:
+            await hub_.broadcast(case_id, "presence.recording",
+                                 {"case_id": case_id, "role": was_recording, "is_recording": False})
 
 
 @app.websocket("/ws/er")

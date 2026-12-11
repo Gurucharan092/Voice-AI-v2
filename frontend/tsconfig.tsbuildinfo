@@ -1,1 +1,0 @@
-{"root":["./src/app.tsx","./src/main.tsx","./src/vite-env.d.ts","./src/hooks/usecasesocket.ts","./src/lib/api.ts","./src/lib/audio.ts","./src/lib/sms.ts","./src/pages/emt.tsx","./src/pages/er.tsx","./src/types/handover.ts"],"version":"5.9.3"}

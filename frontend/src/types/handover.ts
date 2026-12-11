@@ -73,7 +73,7 @@ export interface FollowUpPrompt {
 
 export interface TimelineEntry {
   timestamp: string;
-  source: 'initial' | 'answer' | 'update' | 'chip' | 'sms' | 'confirm';
+  source: 'initial' | 'answer' | 'update' | 'chip' | 'sms' | 'confirm' | 'conversation';
   transcript: string | null;
   changed_fields: Record<string, unknown>;
   vitals_snapshot: Vitals;

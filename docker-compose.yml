@@ -21,6 +21,9 @@ services:
       ADMIN_USER_EMAILS: ${ADMIN_USER_EMAILS:-}
       DEMO_MODE: ${DEMO_MODE:-auto}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      # Conversation voice clips live next to the SQLite file on the named volume
+      MEDIA_DIR: ${MEDIA_DIR:-/data/audio}
+      MAX_AUDIO_MB: ${MAX_AUDIO_MB:-10}
       ASR_TIMEOUT_SEC: ${ASR_TIMEOUT_SEC:-8}
       LLM_TIMEOUT_SEC: ${LLM_TIMEOUT_SEC:-6}
       MOCK_AI_FALLBACK: ${MOCK_AI_FALLBACK:-true}

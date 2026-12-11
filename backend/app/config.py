@@ -5,6 +5,16 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ENV_FILE_PATH = Path(__file__).resolve().parents[1] / ".env"
 
+# Used when CORS_ORIGINS is unset or empty: the Docker web app and the Vite dev servers.
+DEFAULT_CORS_ORIGINS = (
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5174",
+)
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -20,7 +30,8 @@ class Settings(BaseSettings):
     gemini_llm_model: str = "gemini-3.5-flash-lite"  # 2.5-flash-lite is retired for new keys
 
     database_url: str = "sqlite:///./goldenhour.db"
-    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174"
+    # Empty / unset = DEFAULT_CORS_ORIGINS (explicit local origins, never "*")
+    cors_origins: str = ""
     supabase_url: str = ""
     supabase_anon_key: str = ""
     admin_user_emails: str = ""
@@ -36,6 +47,13 @@ class Settings(BaseSettings):
     ollama_model: str = "qwen2.5:3b"
     # CPU-only inference: ~13 s per extraction on an M2 inside Docker, so allow plenty of headroom.
     ollama_timeout_sec: float = 90.0
+
+    # Two-way conversation voice clips: stored as <media_dir>/<case_id>/<message_id>.<ext>
+    # (Docker: /data/audio on the named volume).
+    media_dir: str = "./data/audio"
+    max_audio_mb: float = 10.0
+    # Copilot: False = rule-based suggestions only, even when cloud / local LLMs are configured
+    copilot_llm_enabled: bool = True
 
     enable_local_asr_fallback: bool = False
     # Secret in the SMS gateway URL (/api/sms/webhook?token=...). Empty = webhook switched off.
@@ -67,7 +85,18 @@ class Settings(BaseSettings):
 
     @property
     def cors_origin_list(self) -> list[str]:
-        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        origins = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        return origins or list(DEFAULT_CORS_ORIGINS)
+
+    @property
+    def cors_allow_credentials(self) -> bool:
+        """Browsers reject credentialed responses for a wildcard origin, and pairing the two would
+        let any site make authenticated requests: credentials are off whenever "*" is configured."""
+        return "*" not in self.cors_origin_list
+
+    @property
+    def max_audio_bytes(self) -> int:
+        return int(self.max_audio_mb * 1024 * 1024)
 
     @property
     def admin_email_list(self) -> set[str]:

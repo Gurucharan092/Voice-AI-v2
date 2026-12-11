@@ -187,3 +187,36 @@ export function detectRecorderFormat(): { mimeType: string; extension: string } 
   return { mimeType: '', extension: 'webm' };
 }
 
+
+/**
+ * Speak any sentence in the attender's language (incoming ER text in hands-free mode, or a tapped
+ * prompt). Falls back to English text with an Indian-English voice when the device has no Tamil /
+ * Hindi voice and an English version exists.
+ */
+export async function speakInLanguage(text: string, language: 'ta' | 'hi' | 'en', englishFallback?: string): Promise<void> {
+  if (!text || !('speechSynthesis' in window)) return;
+  const voices = await loadVoices();
+  const nativeVoice = voices.find((v) => v.lang.toLowerCase().startsWith(language));
+  const useEnglish = language !== 'en' && !nativeVoice && Boolean(englishFallback);
+  const say = useEnglish ? (englishFallback as string) : text;
+  const voice = useEnglish || language === 'en'
+    ? voices.find((v) => v.lang.toLowerCase() === 'en-in') || voices.find((v) => v.lang.toLowerCase().startsWith('en'))
+    : nativeVoice;
+  await new Promise<void>((resolve) => {
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(say);
+    utter.lang = useEnglish || language === 'en' ? 'en-IN' : language === 'ta' ? 'ta-IN' : 'hi-IN';
+    if (voice) utter.voice = voice;
+    utter.rate = 0.95;
+    const timeout = window.setTimeout(resolve, 20000);
+    utter.onend = () => {
+      window.clearTimeout(timeout);
+      resolve();
+    };
+    utter.onerror = () => {
+      window.clearTimeout(timeout);
+      resolve();
+    };
+    window.speechSynthesis.speak(utter);
+  });
+}

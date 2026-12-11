@@ -31,6 +31,7 @@ import { buildSmsHref, encodeSmsPacket, erSmsNumberConfigured } from '../lib/sms
 import { useCaseSocket } from '../hooks/useCaseSocket';
 import type { AvpuCode, CasePayload, FollowUpPrompt, Readback } from '../types/handover';
 import SignOutButton from '../auth/SignOutButton';
+import VoiceThread from '../components/VoiceThread';
 
 type RecordIntent = 'initial' | 'answer' | 'update' | 'confirm';
 type ConnStatus = 'idle' | 'recording' | 'processing' | 'retrying' | 'offline';
@@ -827,6 +828,17 @@ export default function EmtPage() {
               </div>
             )}
           </section>
+        )}
+
+        {/* Two-way voice conversation with the ER doctor + AI copilot prompts */}
+        {activeCase && (
+          <VoiceThread
+            caseId={activeCase.id}
+            portal="emt"
+            browserSpeech={!(health?.groq_configured || health?.gemini_configured || health?.local_asr)}
+            defaultSpeechLang={speechLang}
+            onCaseUpdated={setActiveCase}
+          />
         )}
 
         {/* Quick Text Handover Input */}

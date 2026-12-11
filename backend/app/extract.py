@@ -352,7 +352,7 @@ def _build_user_prompt(
     return f"{prefix}\nTranscript: \"{normalized_transcript}\"".strip()
 
 
-async def _call_groq_llama(user_prompt: str) -> str:
+async def _call_groq_llama(user_prompt: str, system_prompt: str = EXTRACTION_SYSTEM_PROMPT) -> str:
     settings = get_settings()
     if not settings.groq_api_key or settings.groq_api_key.startswith("gsk_your_"):
         raise ExtractionError("GROQ_API_KEY is not configured")
@@ -365,7 +365,7 @@ async def _call_groq_llama(user_prompt: str) -> str:
         "response_format": {"type": "json_object"},
         **({"reasoning_effort": "low"} if "gpt-oss" in settings.groq_llm_model else {}),
         "messages": [
-            {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
     }
@@ -381,7 +381,7 @@ async def _call_groq_llama(user_prompt: str) -> str:
     return payload["choices"][0]["message"]["content"]
 
 
-async def _call_gemini_flash(user_prompt: str) -> str:
+async def _call_gemini_flash(user_prompt: str, system_prompt: str = EXTRACTION_SYSTEM_PROMPT) -> str:
     settings = get_settings()
     if not settings.gemini_api_key or settings.gemini_api_key.startswith("AIza_your_"):
         raise ExtractionError("GEMINI_API_KEY is not configured")
@@ -392,7 +392,7 @@ async def _call_gemini_flash(user_prompt: str) -> str:
     )
     headers = {"x-goog-api-key": settings.gemini_api_key}
     body = {
-        "systemInstruction": {"parts": [{"text": EXTRACTION_SYSTEM_PROMPT}]},
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         "generationConfig": {
             "temperature": 0.0,
@@ -419,7 +419,12 @@ OLLAMA_OUTPUT_HINT = (
 )
 
 
-async def _call_ollama(user_prompt: str) -> str:
+async def _call_ollama(
+    user_prompt: str,
+    system_prompt: str = EXTRACTION_SYSTEM_PROMPT,
+    output_hint: str = OLLAMA_OUTPUT_HINT,
+    max_tokens: int = 400,
+) -> str:
     """Local LLM through Ollama's OpenAI-compatible chat endpoint (no API key)."""
     settings = get_settings()
     if not settings.local_llm_configured:
@@ -429,11 +434,11 @@ async def _call_ollama(user_prompt: str) -> str:
     body = {
         "model": settings.ollama_model,
         "temperature": 0.0,
-        "max_tokens": 400,
+        "max_tokens": max_tokens,
         "response_format": {"type": "json_object"},
         "messages": [
-            {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
-            {"role": "user", "content": f"{user_prompt}\n{OLLAMA_OUTPUT_HINT}"},
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"{user_prompt}\n{output_hint}"},
         ],
     }
 
